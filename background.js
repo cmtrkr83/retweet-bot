@@ -1,9 +1,8 @@
 // Background Service Worker
 
-// Hafif mod (Fx API + GraphQL) KAPALI: X queryId'leri döndürdükçe GraphQL
-// 404 veriyor, uygun tweet bulunsa bile gönderemiyor. Sadece heavy (sekmeli)
-// mod kullanılıyor. Açmak için true yap.
-const USE_LIGHT_MODE = false;
+// Önce hafif mod (Fx API + GraphQL) denenir; başarısız olursa heavy (sekmeli)
+// moda geçilir. X queryId'leri değişebildiğinden fallback korunur.
+const USE_LIGHT_MODE = true;
 
 chrome.runtime.onInstalled.addListener(() => {
   console.log('Twitter Auto Retweet eklentisi yüklendi');
@@ -79,7 +78,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // Yazma: X web GraphQL CreateRetweet (loginli cookie'leri kullanır, ücretli API değil)
 const X_BEARER = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 // queryId'ler X tarafından periyodik döndürülür. Birincil + yedek liste dene, çalışanı cache'le.
-const RETWEET_QUERY_IDS = ['LFho5rIi4xcKO90p9jwG7A'];
+const RETWEET_QUERY_IDS = [
+  'LFho5rIi4xcKO90p9jwG7A',
+  'ojPdsZsimiJrUGLR1sjUtA',
+  'mbRO74GrOvSfRcJnlMapnQ'
+];
 const X_FEATURES = {
   creator_subscriptions_tweet_preview_api_enabled: true,
   tweetypie_unmention_optimization_enabled: true,
@@ -147,13 +150,29 @@ function flattenFxResults(results) {
 }
 
 async function fetchTimelineViaFx(username, count = 10) {
-  const url = `https://api.fxtwitter.com/2/profile/${encodeURIComponent(username)}/statuses?count=${Math.min(Math.max(count, 1), 20)}`;
-  const res = await fetch(url, { method: 'GET' });
-  if (res.status === 204) return [];
-  if (!res.ok) throw new Error(`Fx API hata: HTTP ${res.status}`);
-  const data = await res.json();
-  if (data.code !== 200) throw new Error(`Fx API hata: ${data.code} ${data.message || ''}`);
-  return flattenFxResults(data.results || []);
+  // Fx API bazı count değerlerinde aralıklı 404 döndürüyor. Aynı timeline'ı
+  // farklı count değerleriyle birkaç kez dene; geçici 404 yüzünden heavy moda
+  // düşülmesin. Boş (204/0 sonuç) geçerli bir yanıttır.
+  const wanted = Math.min(Math.max(count, 1), 20);
+  const attempts = [...new Set([wanted, 20, 10, Math.max(3, wanted - 1), 3])];
+  let lastStatus = null;
+  for (const n of attempts) {
+    const url = `https://api.fxtwitter.com/2/profile/${encodeURIComponent(username)}/statuses?count=${n}`;
+    try {
+      const res = await fetch(url, { method: 'GET' });
+      if (res.status === 204) return [];
+      if (!res.ok) { lastStatus = res.status; await new Promise(r => setTimeout(r, 400)); continue; }
+      const data = await res.json();
+      if (data.code !== 200) { lastStatus = data.code; await new Promise(r => setTimeout(r, 400)); continue; }
+      const items = flattenFxResults(data.results || []);
+      if (items.length) return items;
+    } catch (e) {
+      lastStatus = e?.message || 'network';
+    }
+    await new Promise(r => setTimeout(r, 400));
+  }
+  if (lastStatus === null) return [];
+  throw new Error(`Fx API hata: HTTP ${lastStatus}`);
 }
 
 async function getXCookies() {
@@ -195,8 +214,12 @@ async function retweetViaGraphQL(tweetId) {
       });
 
       if (res.status === 404) {
-        lastError = new Error(`queryId geçersiz (404): ${qid}`);
-        continue; // sonraki queryId'yi dene
+        // 404 her zaman queryId hatası değil; geçici X yanıtı da olabilir.
+        // Tekrar yedek queryId'ler dene, başarısız olanı cache'leme.
+        lastError = new Error(`CreateRetweet 404 (${qid})`);
+        console.warn(`[hafif mod] ${qid} 404 döndü, yedek queryId deneniyor`);
+        await new Promise(r => setTimeout(r, 800));
+        continue;
       }
       if (res.status === 403 || res.status === 429) {
         const txt = await res.text().catch(() => '');
@@ -456,7 +479,7 @@ async function countArticles(tabId) {
   try {
     const r = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => document.querySelectorAll('article[data-testid="tweet"]').length
+      func: () => document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"]').length
     });
     return r[0]?.result || 0;
   } catch (e) {
@@ -512,10 +535,16 @@ async function openRepostsTab(tabId, username, profileUrl) {
         const hrefs = [...new Set(
           links.map(a => a.getAttribute('href')).filter(h => h && h.toLowerCase().includes('/' + u + '/'))
         )].slice(0, 20);
-        let cand = links.find(a => String(a.getAttribute('href') || '').toLowerCase().includes('/reposts'));
+        let cand = links.find(a => {
+          const h = String(a.getAttribute('href') || '').toLowerCase();
+          const t = String(a.textContent || a.getAttribute('aria-label') || '').toLowerCase();
+          return h.includes('/reposts') || /repost|yeniden (yayınla|yayın|gönderi)|yeniden paylaş/.test(t);
+        });
         if (!cand) {
-          const tabs = [...document.querySelectorAll('[role="tab"]')];
-          cand = tabs.find(el => /repost/i.test(el.textContent || ''));
+          const tabs = [...document.querySelectorAll('[role="tab"], [data-testid="tab"]')];
+          cand = tabs.find(el => /repost|yeniden/i.test(
+            String(el.textContent || '') + ' ' + String(el.getAttribute('aria-label') || '')
+          ));
         }
         if (cand) { cand.click(); return { clicked: true }; }
         return { clicked: false, hrefs };
@@ -533,14 +562,16 @@ async function openRepostsTab(tabId, username, profileUrl) {
   } catch (e) {
     console.log('Reposts sekme tıklama hatası:', e.message);
   }
-  try {
-    await chrome.tabs.update(tabId, { url: `${profileUrl}/reposts` });
-    await waitForPageComplete(tabId);
-    if (await waitForArticles(tabId, 6, 1500)) return { ok: true, via: 'url' };
-    return { ok: false, via: 'url', hint: 'Reposts sekmesi açılamadı (/reposts boş geldi). Sekme adını profilde elle kontrol edin.' };
-  } catch (e) {
-    return { ok: false, via: 'url', hint: 'Reposts sekmesi hatası: ' + e.message };
+  for (const path of ['/reposts', '/retweets']) {
+    try {
+      await chrome.tabs.update(tabId, { url: `${profileUrl}${path}` });
+      await waitForPageComplete(tabId);
+      if (await waitForArticles(tabId, 8, 1200)) return { ok: true, via: 'url', path };
+    } catch (e) {
+      console.warn(`Reposts URL denemesi başarısız (${path}):`, e.message);
+    }
   }
+  return { ok: false, via: 'url', hint: 'Reposts sekmesi açılamadı (/reposts ve /retweets boş geldi). X arayüzü değişmiş olabilir.' };
 }
 
 async function processProfileTab(targetTab, profileUrl, username, tabKey, history, budget, retweetType) {
@@ -571,6 +602,7 @@ async function processProfileTab(targetTab, profileUrl, username, tabKey, histor
 }
 
 async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
+  let createdTabId = null;
   try {
     console.log('checkAndRetweet başladı');
     
@@ -593,10 +625,9 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
     const tabs = await chrome.tabs.query({ url: ['https://twitter.com/*', 'https://x.com/*'] });
     console.log(`${tabs.length} adet Twitter/X sekmesi bulundu`);
     
-    let targetTab;
     const profileUrl = `https://x.com/${data.targetUsername}`;
+    let targetTab;
     
-    // Her zaman sayfayı yeniden yükle - daha güvenilir
     if (tabs.length > 0) {
       targetTab = tabs[0];
       console.log(`Mevcut sekme kullanılıyor: ${targetTab.id}`);
@@ -609,6 +640,7 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
       });
       console.log(`Yeni sekme oluşturuldu: ${targetTab.id}`);
     }
+    createdTabId = targetTab.id ?? null;
     
     // X Temmuz 2026 sonrası: Posts ve Reposts ayrı sekmede. Ayar tipine göre
     // gezilecek sekmeler belirlenir, tweet bütçesi sekmeler arası paylaşılır.
@@ -724,6 +756,33 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
     console.error('Hata detayı:', error.stack);
     const entry = await recordRun({ success: false, message: error.message, mode: 'heavy', trigger, username: '', durationMs: Date.now() - startMs });
     return { success: false, message: error.message, stats: entry };
+  } finally {
+    if (createdTabId !== null) {
+      let cleanupRecord;
+      try {
+        await chrome.tabs.remove(createdTabId);
+        cleanupRecord = {
+          tabId: createdTabId,
+          success: true,
+          timestamp: new Date().toISOString()
+        };
+        console.log(`Kontrol sekmesi kapatıldı: ${createdTabId}`);
+      } catch (error) {
+        const reason = String(error?.message || error).slice(0, 160);
+        cleanupRecord = {
+          tabId: createdTabId,
+          success: false,
+          error: reason,
+          timestamp: new Date().toISOString()
+        };
+        console.warn(`Kontrol sekmesi kapatılamadı (${createdTabId}):`, reason);
+      }
+      try {
+        await chrome.storage.local.set({ lastTabCleanup: cleanupRecord });
+      } catch (error) {
+        console.warn(`Sekme kapatma sonucu kaydedilemedi (${createdTabId}):`, error.message);
+      }
+    }
   }
 }
 
@@ -751,7 +810,7 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
       }
       
       // Tweet'leri bul
-      const articles = document.querySelectorAll('article[data-testid="tweet"]');
+      const articles = document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"]');
       
       if (articles.length === 0) {
         resolve({ success: false, message: 'Tweet bulunamadı. Sayfa yükleniyor olabilir.', stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAd: 0 } });
