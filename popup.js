@@ -1,4 +1,6 @@
 // Popup JavaScript
+let skipAuthors = [];
+
 document.addEventListener('DOMContentLoaded', () => {
   const usernameInput = document.getElementById('username');
   const tweetCountSelect = document.getElementById('tweetCount');
@@ -6,15 +8,39 @@ document.addEventListener('DOMContentLoaded', () => {
   const saveBtn = document.getElementById('saveBtn');
   const checkBtn = document.getElementById('checkBtn');
   const statusMessage = document.getElementById('statusMessage');
+  const skipAuthorInput = document.getElementById('skipAuthorInput');
+  const addSkipAuthorBtn = document.getElementById('addSkipAuthorBtn');
+  const skipAuthorChips = document.getElementById('skipAuthorChips');
   
   // Mevcut ayarları yükle
   loadSettings();
+  loadSkipAuthors();
   
   // İstatistikleri yükle
   loadStats();
   
+  // Dışlanacak hesap ekleme
+  addSkipAuthorBtn.addEventListener('click', addSkipAuthor);
+  skipAuthorInput.addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addSkipAuthor();
+    }
+  });
+  skipAuthorChips.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-username]');
+    if (!btn) return;
+    const name = btn.dataset.username;
+    skipAuthors = skipAuthors.filter(n => n !== name);
+    await chrome.storage.local.set({ skipAuthors });
+    renderSkipAuthors();
+    showStatus(`@${name} dışlananlardan çıkarıldı.`, 'info');
+  });
+
   // Kaydet butonu
   saveBtn.addEventListener('click', async () => {
+    // Input'ta bekleyen hesap varsa önce onu ekle
+    if (skipAuthorInput.value.trim()) await addSkipAuthor();
     const username = usernameInput.value.trim().replace(/@/g, '');
     const tweetCount = parseInt(tweetCountSelect.value);
     const checkInterval = parseInt(checkIntervalSelect.value);
@@ -167,6 +193,72 @@ function loadStats() {
     if (data.lastRun) renderLastRun(data.lastRun);
     renderHistory(data.runHistory || []);
   });
+}
+
+
+function normalizeAuthor(value) {
+  return String(value || '').trim().replace(/@/g, '').toLowerCase();
+}
+
+async function loadSkipAuthors() {
+  const data = await chrome.storage.local.get(['skipAuthors']);
+  if (Array.isArray(data.skipAuthors)) {
+    skipAuthors = data.skipAuthors.map(normalizeAuthor).filter(Boolean);
+  } else {
+    // İlk kurulum: eski sabit filtreyi koru ve arayüzde görünür yap
+    skipAuthors = ['yusuf__tekin'];
+    await chrome.storage.local.set({ skipAuthors });
+  }
+  renderSkipAuthors();
+}
+
+function renderSkipAuthors() {
+  const container = document.getElementById('skipAuthorChips');
+  if (!container) return;
+  container.innerHTML = '';
+  if (skipAuthors.length === 0) {
+    const empty = document.createElement('span');
+    empty.className = 'empty-chips';
+    empty.textContent = 'Henüz dışlanan hesap yok';
+    container.appendChild(empty);
+    return;
+  }
+  skipAuthors.forEach(name => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.textContent = '@' + name;
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.dataset.username = name;
+    removeBtn.setAttribute('aria-label', `@${name} hesabını listeden çıkar`);
+    removeBtn.textContent = '×';
+    chip.appendChild(removeBtn);
+    container.appendChild(chip);
+  });
+}
+
+async function addSkipAuthor() {
+  const input = document.getElementById('skipAuthorInput');
+  if (!input) return;
+  const name = normalizeAuthor(input.value);
+  if (!name) return;
+
+  if (!/^[a-z0-9_]{1,15}$/.test(name)) {
+    showStatus('Geçersiz kullanıcı adı. Sadece harf, rakam ve _ kullanın (en fazla 15 karakter).', 'error');
+    return;
+  }
+  if (skipAuthors.includes(name)) {
+    showStatus(`@${name} zaten dışlananlar listesinde.`, 'info');
+    input.value = '';
+    return;
+  }
+
+  skipAuthors.push(name);
+  await chrome.storage.local.set({ skipAuthors });
+  input.value = '';
+  renderSkipAuthors();
+  showStatus(`@${name} dışlanan hesaplara eklendi.`, 'success');
 }
 
 function modeLabel(mode) {

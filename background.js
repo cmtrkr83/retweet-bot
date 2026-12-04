@@ -3,29 +3,161 @@
 // Önce hafif mod (Fx API + GraphQL) denenir; başarısız olursa heavy (sekmeli)
 // moda geçilir. X queryId'leri değişebildiğinden fallback korunur.
 const USE_LIGHT_MODE = true;
+const CHECK_ALARM = 'checkTweets';
+const STARTUP_ALARM = 'startupCheck';
+const KEEPER_ALARM = 'keeper';
+
+// Arayüzden yönetilen dışlanacak hesaplar. Storage'da yoksa bu varsayılan
+// liste kullanılır (ilk kurulumda @yusuf__tekin dışlanmış gelsin).
+const DEFAULT_SKIP_AUTHORS = ['yusuf__tekin'];
+function normalizeSkipAuthors(list) {
+  return (Array.isArray(list) ? list : [])
+    .map(u => normalizeUsername(u || ''))
+    .filter(Boolean);
+}
+
+// checkInterval ayarını güvenli şekilde dakikaya çevir
+async function getCheckIntervalMinutes() {
+  try {
+    const data = await chrome.storage.local.get(['checkInterval']);
+    const n = Number(data.checkInterval);
+    if (Number.isFinite(n) && n >= 1) return Math.min(n, 1440);
+  } catch (_) {}
+  return 60;
+}
+
+// Alarmı idempotent şekilde garanti et. Profil sıfırlansa veya service worker
+// yeniden başlasa bile otomatik kontrolün kaybolmasını engeller.
+async function ensureCheckAlarm(reason = '') {
+  try {
+    const interval = await getCheckIntervalMinutes();
+    const existing = await chrome.alarms.get(CHECK_ALARM);
+    if (!existing || Number(existing.periodInMinutes) !== interval) {
+      await chrome.alarms.create(CHECK_ALARM, { periodInMinutes: interval });
+      console.log(`[alarm] kuruldu/güncellendi (${reason}): her ${interval} dk`);
+      // Ana alarm yoktu/yeniden kuruldu: büyük ihtimalle yeni tarayıcı oturumu.
+      // Saatlik alarmı beklemeden 1 dk sonra bir kez kontrol et.
+      const startupExisting = await chrome.alarms.get(STARTUP_ALARM);
+      if (!startupExisting) {
+        await chrome.alarms.create(STARTUP_ALARM, { delayInMinutes: 1 });
+        console.log('[startup] ana alarm yeniden kuruldu, ısınma planlandı');
+      }
+    }
+  } catch (e) {
+    console.warn('[alarm] garanti edilemedi:', e?.message || e);
+  }
+}
+
+// Kısa aralıklı bekçi alarmı. Chrome açılışında service worker'ı (ve dolayısıyla
+// bu kodu) uyandıran tek güvenilir mekanizma bu; onStartup --load-extension
+// ile yüklenen eklentilerde tetiklenmiyor.
+async function ensureKeeperAlarm(reason = '') {
+  try {
+    const existing = await chrome.alarms.get(KEEPER_ALARM);
+    if (!existing || Number(existing.periodInMinutes) !== 2) {
+      await chrome.alarms.create(KEEPER_ALARM, { periodInMinutes: 2 });
+      console.log(`[keeper] kuruldu/güncellendi (${reason})`);
+    }
+  } catch (e) {
+    console.warn('[keeper] garanti edilemedi:', e?.message || e);
+  }
+}
+
+// chrome.storage.session tarayıcı oturumu boyunca yaşar, tarayıcı kapanınca
+// temizlenir. Bekçi alarmı sayesinde service worker açılıştan kısa süre sonra
+// uyanır; bayrak yoksa yeni oturumdur -> 1 dk sonra tek seferlik kontrol kur.
+async function ensureSessionStartup(reason = '') {
+  try {
+    const s = await chrome.storage.session.get(['startupWarmupDone']);
+    if (s.startupWarmupDone) return;
+    await chrome.storage.session.set({ startupWarmupDone: true });
+    const existing = await chrome.alarms.get(STARTUP_ALARM);
+    if (existing) return;
+    await chrome.alarms.create(STARTUP_ALARM, { delayInMinutes: 1 });
+    console.log(`[startup] yeni tarayıcı oturumu, ısınma planlandı (${reason})`);
+  } catch (e) {
+    console.warn('[startup] oturum kontrolü hatası:', e?.message || e);
+  }
+}
+
+// Son kontrol intervalin 1.5 katından daha eskiyse (ör. gece boyunca kapalı
+// kaldıysa) 1 dk sonrasına bir kerelik ısınma kontrolü kur. Böylece onStartup
+// tetiklenmese bile tarayıcı açılışında kısa sürede ilk kontrol yapılır.
+async function scheduleStartupCheckIfStale(reason = '') {
+  try {
+    const { lastCheck } = await chrome.storage.local.get(['lastCheck']);
+    const interval = await getCheckIntervalMinutes();
+    const ageMs = Date.now() - (Date.parse(lastCheck) || 0);
+    if (lastCheck && ageMs < interval * 1.5 * 60000) return;
+    const existing = await chrome.alarms.get(STARTUP_ALARM);
+    if (existing) return;
+    await chrome.alarms.create(STARTUP_ALARM, { delayInMinutes: 1 });
+    console.log(`[startup] son kontrol eski (${Math.round(ageMs / 60000)} dk), ısınma planlandı (${reason})`);
+  } catch (e) {
+    console.warn('[startup] ısınma planlanamadı:', e?.message || e);
+  }
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   console.log('Twitter Auto Retweet eklentisi yüklendi');
-  
-  // Varsayılan ayarları yükle ve alarm kur
-  chrome.storage.local.get(['checkInterval'], (data) => {
-    const interval = data.checkInterval || 60;
-    chrome.alarms.create('checkTweets', {
-      periodInMinutes: interval
-    });
-    console.log(`Alarm kuruldu: Her ${interval} dakikada`);
-  });
+  ensureCheckAlarm('onInstalled');
+  ensureKeeperAlarm('onInstalled');
+  ensureSessionStartup('onInstalled');
+  scheduleStartupCheckIfStale('onInstalled');
 });
+
+// Chromium/konteyner her açıldığında alarmın varlığını doğrula + ısınma planla
+chrome.runtime.onStartup.addListener(() => {
+  console.log('[startup] Chromium açıldı, alarm kontrol ediliyor');
+  ensureCheckAlarm('onStartup');
+  ensureKeeperAlarm('onStartup');
+  ensureSessionStartup('onStartup');
+  scheduleStartupCheckIfStale('onStartup');
+});
+
+// Service worker her uyandığında alarmları ve (gerekirse) ısınmayı garanti et
+ensureCheckAlarm('service-worker-start');
+ensureKeeperAlarm('service-worker-start');
+ensureSessionStartup('service-worker-start');
+scheduleStartupCheckIfStale('service-worker-start');
 
 // Alarm tetiklendiğinde
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === 'checkTweets') {
+  if (alarm.name === CHECK_ALARM) {
     console.log('Otomatik kontrol başlatılıyor...');
     try {
       const result = await checkAndRetweet('auto');
       console.log('Otomatik kontrol tamamlandı:', result);
     } catch (error) {
       console.error('Otomatik kontrol hatası:', error);
+    }
+    return;
+  }
+
+  if (alarm.name === KEEPER_ALARM) {
+    await ensureCheckAlarm('keeper');
+    await ensureSessionStartup('keeper');
+    return;
+  }
+
+  if (alarm.name === STARTUP_ALARM) {
+    // Bu arada saatlik kontrol çalıştıysa gereksiz tekrarı önle
+    try {
+      const { lastCheck } = await chrome.storage.local.get(['lastCheck']);
+      const interval = await getCheckIntervalMinutes();
+      const ageMs = Date.now() - (Date.parse(lastCheck) || 0);
+      if (lastCheck && ageMs < interval * 0.5 * 60000) {
+        console.log('[startup] son kontrol yeni, ısınma atlandı');
+        return;
+      }
+    } catch (_) {}
+
+    console.log('[startup] ısınma kontrolü başlatılıyor...');
+    try {
+      const result = await checkAndRetweet('startup');
+      console.log('[startup] ısınma kontrolü tamamlandı:', result);
+    } catch (error) {
+      console.error('[startup] ısınma kontrolü hatası:', error);
     }
   }
 });
@@ -280,6 +412,7 @@ async function recordRun(run) {
     skippedAlready: run.skippedAlready || 0,
     skippedReply: run.skippedReply || 0,
     skippedRepost: run.skippedRepost || 0,
+    skippedAuthor: run.skippedAuthor || 0,
     skippedAd: run.skippedAd || 0,
     message: run.message || '',
     durationMs: run.durationMs || 0
@@ -304,13 +437,14 @@ async function recordRun(run) {
   return entry;
 }
 
-async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, retweetType) {
+async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, retweetType, skipAuthors = []) {
   // 1) Hafif okuma: Fx API (sekme yok, DOM yok)
   const items = await fetchTimelineViaFx(targetUsername, Math.max(tweetCount * 2, 5));
   console.log(`[hafif mod] Fx API'den ${items.length} tweet alındı`);
 
   const eligible = [];
-  let skippedAlready = 0, skippedReply = 0, skippedRepost = 0;
+  const skipSet = new Set(normalizeSkipAuthors(skipAuthors));
+  let skippedAlready = 0, skippedReply = 0, skippedRepost = 0, skippedAuthor = 0;
   const targetLower = normalizeUsername(targetUsername);
   for (const item of items) {
     const rawId = item?.id ?? item?.tweetID;
@@ -322,6 +456,14 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
       skippedAlready++;
       continue;
     }
+    // Filtrelenen hesapların tweetleri hiçbir modda retweet edilmez
+    const authorLower = normalizeUsername(item.author?.screen_name || '');
+    if (skipSet.has(authorLower)) {
+      console.log(`[hafif mod] ${itemId} @${authorLower} (filtreli hesap), atlanıyor`);
+      skippedAuthor++;
+      continue;
+    }
+
     // Reply mi? (Fx: replying_to veya replying_to_status doluysa reply)
     // Not: quote tweet'lerde replying_to=null olur, orijinal sayılır (bilerek).
     if (item.replying_to || item.replying_to_status) {
@@ -331,7 +473,6 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
     }
     // Orijinal mi / repost mu? (Fx: reposted_by varsa hedef kullanıcının retweet'i)
     // author boşsa sadece reposted_by'ya güven (yanlış elemeyi önler).
-    const authorLower = normalizeUsername(item.author?.screen_name || '');
     const hasRepostedBy = Boolean(item.reposted_by);
     const authorMismatch = Boolean(authorLower) && authorLower !== targetLower;
     const isRepost = hasRepostedBy || authorMismatch;
@@ -355,6 +496,7 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
     skippedAlready,
     skippedReply,
     skippedRepost,
+    skippedAuthor,
     skippedAd: 0 // hafif modda reklam dönmez
   };
 
@@ -370,18 +512,37 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
   for (const tweetId of eligible) {
     // Rate-limit dostu küçük gecikme
     await new Promise(r => setTimeout(r, 1200 + Math.random() * 800));
+    let lastErr = null;
     try {
       await retweetViaGraphQL(tweetId);
       console.log(`[hafif mod] retweet OK: ${tweetId}`);
       retweetedIds.push(tweetId);
+      continue;
     } catch (e) {
-      const reason = String(e?.message || e).slice(0, 160);
-      console.warn(`[hafif mod] retweet BAŞARISIZ ${tweetId}: ${reason}`);
-      failedIds.push({ tweetId, reason });
-      // Duplicate/already-retweeted ise history'e ekle ki tekrar denenmesin
-      if (/already|duplicate|326|already retweeted/i.test(reason)) {
-        try { await saveRetweetsToHistory(targetUsername, [tweetId]); } catch (_) {}
+      lastErr = e;
+    }
+
+    // 344 = AuthorizationError; X'te geçici olabiliyor. Bir kez daha dene.
+    const firstReason = String(lastErr?.message || lastErr || '');
+    if (/344|AuthorizationError/i.test(firstReason)) {
+      console.warn(`[hafif mod] ${tweetId} 344 aldı, 1 kez tekrar deneniyor...`);
+      await new Promise(r => setTimeout(r, 2500 + Math.random() * 1500));
+      try {
+        await retweetViaGraphQL(tweetId);
+        console.log(`[hafif mod] retweet OK (344 sonrası tekrar): ${tweetId}`);
+        retweetedIds.push(tweetId);
+        continue;
+      } catch (e2) {
+        lastErr = e2;
       }
+    }
+
+    const reason = String(lastErr?.message || lastErr || 'bilinmeyen hata').slice(0, 160);
+    console.warn(`[hafif mod] retweet BAŞARISIZ ${tweetId}: ${reason}`);
+    failedIds.push({ tweetId, reason });
+    // Duplicate/already-retweeted ise history'e ekle ki tekrar denenmesin
+    if (/already|duplicate|326|already retweeted/i.test(reason)) {
+      try { await saveRetweetsToHistory(targetUsername, [tweetId]); } catch (_) {}
     }
   }
 
@@ -408,9 +569,9 @@ async function checkAndRetweet(trigger = 'manual') {
   try {
     console.log('checkAndRetweet başladı (heavy mod)');
 
-    const data = await chrome.storage.local.get(['targetUsername', 'retweetHistory', 'tweetCount', 'retweetType']);
+    const data = await chrome.storage.local.get(['targetUsername', 'retweetHistory', 'tweetCount', 'retweetType', 'skipAuthors']);
     if (!data.targetUsername) {
-      const fail = { success: false, message: 'Lütfen önce takip edilecek kullanıcı adını ayarlayın', mode: 'none', retweetedIds: [], checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAd: 0 };
+      const fail = { success: false, message: 'Lütfen önce takip edilecek kullanıcı adını ayarlayın', mode: 'none', retweetedIds: [], checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAuthor: 0, skippedAd: 0 };
       const entry = await recordRun({ ...fail, trigger, username: '', durationMs: Date.now() - startMs });
       return { ...fail, stats: entry };
     }
@@ -421,7 +582,7 @@ async function checkAndRetweet(trigger = 'manual') {
   let lightFallbackInfo = null;
     if (USE_LIGHT_MODE) {
     try {
-      const lightResult = await checkAndRetweetLight(data.targetUsername, retweetHistory, tweetCount, retweetType);
+      const lightResult = await checkAndRetweetLight(data.targetUsername, retweetHistory, tweetCount, retweetType, data.skipAuthors ?? DEFAULT_SKIP_AUTHORS);
       console.log('Hafif mod sonucu:', lightResult);
       // Başarılı retweet varsa bitir. "Uygun yok" sonucu KESİN DEĞİL:
       // Fx şekli/thread/quote yüzünden yanlış eleme olabilir, heavy ile ikinci görüş al.
@@ -487,7 +648,7 @@ async function countArticles(tabId) {
   }
 }
 
-async function waitForArticles(tabId, tries = 10, delayMs = 1500) {
+async function waitForArticles(tabId, tries = 14, delayMs = 1500) {
   for (let i = 0; i < tries; i++) {
     await new Promise(r => setTimeout(r, delayMs));
     const n = await countArticles(tabId);
@@ -574,16 +735,30 @@ async function openRepostsTab(tabId, username, profileUrl) {
   return { ok: false, via: 'url', hint: 'Reposts sekmesi açılamadı (/reposts ve /retweets boş geldi). X arayüzü değişmiş olabilir.' };
 }
 
-async function processProfileTab(targetTab, profileUrl, username, tabKey, history, budget, retweetType) {
+async function processProfileTab(targetTab, profileUrl, username, tabKey, history, budget, retweetType, skipAuthors = []) {
   const tabLabel = tabKey === 'reposts' ? 'Reposts' : 'Posts';
   console.log(`--- Sekme işleniyor: ${tabLabel} (bütçe: ${budget}) ---`);
   await chrome.tabs.update(targetTab.id, { url: profileUrl });
   await waitForPageComplete(targetTab.id);
   const loaded = await waitForArticles(targetTab.id);
   if (tabKey === 'reposts') {
-    const opened = await openRepostsTab(targetTab.id, username, profileUrl);
+    let opened = await openRepostsTab(targetTab.id, username, profileUrl);
     if (!opened.ok) {
-      return { success: false, message: `@${username} (${tabLabel} sekmesi): ${opened.hint || 'açılamadı.'}`, retweetedIds: [], failedIds: [], tabKey, stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAd: 0 } };
+      // Restart sonrası X bazen profili yarım render ediyor; sayfayı tamamen
+      // yenileyip bir kez daha dene.
+      console.warn(`[${tabLabel}] ilk deneme başarısız, sayfa yenilenip tekrar denenecek...`);
+      try {
+        await chrome.tabs.reload(targetTab.id);
+        await waitForPageComplete(targetTab.id, 20000);
+        await new Promise(r => setTimeout(r, 2000));
+        await waitForArticles(targetTab.id, 6, 1500);
+      } catch (e) {
+        console.warn('Yenileme sonrası bekleme hatası:', e.message);
+      }
+      opened = await openRepostsTab(targetTab.id, username, profileUrl);
+    }
+    if (!opened.ok) {
+      return { success: false, message: `@${username} (${tabLabel} sekmesi): ${opened.hint || 'açılamadı.'}`, retweetedIds: [], failedIds: [], tabKey, stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAuthor: 0, skippedAd: 0 } };
     }
   } else if (!loaded) {
     console.warn(`⚠ ${tabLabel} sekmesinde tweet yüklenemedi, yine de devam...`);
@@ -593,7 +768,7 @@ async function processProfileTab(targetTab, profileUrl, username, tabKey, histor
   const results = await chrome.scripting.executeScript({
     target: { tabId: targetTab.id },
     func: findAndRetweetLatest,
-    args: [username, history, budget, retweetType, tabKey]
+    args: [username, history, budget, retweetType, tabKey, skipAuthors]
   });
   const result = results[0].result;
   result.tabKey = tabKey;
@@ -607,7 +782,8 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
     console.log('checkAndRetweet başladı');
     
     // Ayarları al
-    const data = await chrome.storage.local.get(['targetUsername', 'retweetHistory', 'tweetCount', 'retweetType']);
+    const data = await chrome.storage.local.get(['targetUsername', 'retweetHistory', 'tweetCount', 'retweetType', 'skipAuthors']);
+    const skipAuthors = data.skipAuthors ?? DEFAULT_SKIP_AUTHORS;
     console.log('Ayarlar alındı:', { username: data.targetUsername, tweetCount: data.tweetCount, retweetType: data.retweetType });
     
     if (!data.targetUsername) {
@@ -638,9 +814,9 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
         url: profileUrl,
         active: false 
       });
+      createdTabId = targetTab.id ?? null; // sadece kendi açtığımız sekmeyi kapat
       console.log(`Yeni sekme oluşturuldu: ${targetTab.id}`);
     }
-    createdTabId = targetTab.id ?? null;
     
     // X Temmuz 2026 sonrası: Posts ve Reposts ayrı sekmede. Ayar tipine göre
     // gezilecek sekmeler belirlenir, tweet bütçesi sekmeler arası paylaşılır.
@@ -663,10 +839,10 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
       const runHistory = retweetHistory.concat(merged.retweetedIds.map(id => ({ tweetId: id })));
       let r;
       try {
-        r = await processProfileTab(targetTab, profileUrl, data.targetUsername, tabKey, runHistory, remaining, retweetType);
+        r = await processProfileTab(targetTab, profileUrl, data.targetUsername, tabKey, runHistory, remaining, retweetType, skipAuthors);
       } catch (e) {
         console.warn(`${tabKey} sekme hatası:`, e.message);
-        r = { success: false, message: `hata: ${e.message}`, retweetedIds: [], failedIds: [], stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAd: 0 } };
+        r = { success: false, message: `hata: ${e.message}`, retweetedIds: [], failedIds: [], stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAuthor: 0, skippedAd: 0 } };
       }
       const st = r.stats || {};
       merged.checkedCount += st.checkedCount || 0;
@@ -674,6 +850,7 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
       merged.skippedAlready += st.skippedAlready || 0;
       merged.skippedReply += st.skippedReply || 0;
       merged.skippedRepost += st.skippedRepost || 0;
+      merged.skippedAuthor += st.skippedAuthor || 0;
       merged.skippedAd += st.skippedAd || 0;
       merged.retweetedIds.push(...(r.retweetedIds || []));
       for (const f of (r.failedIds || [])) {
@@ -695,6 +872,7 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
         skippedAlready: merged.skippedAlready,
         skippedReply: merged.skippedReply,
         skippedRepost: merged.skippedRepost,
+        skippedAuthor: merged.skippedAuthor,
         skippedAd: merged.skippedAd
       }
     };
@@ -711,6 +889,7 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
       skippedAlready: pageStats.skippedAlready || 0,
       skippedReply: pageStats.skippedReply || 0,
       skippedRepost: pageStats.skippedRepost || 0,
+      skippedAuthor: pageStats.skippedAuthor || 0,
       skippedAd: pageStats.skippedAd || 0,
       durationMs: Date.now() - startMs
     };
@@ -787,11 +966,12 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
 }
 
 // Sayfa içinde çalışacak fonksiyon
-function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retweetType = 'both', tabKey = 'posts') {
+function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retweetType = 'both', tabKey = 'posts', skipAuthors = []) {
   return new Promise((resolve) => {
     try {
       const norm = (u) => String(u || '').trim().replace(/@/g, '').toLowerCase();
       const targetLower = norm(targetUsername);
+      const skipSet = new Set((Array.isArray(skipAuthors) ? skipAuthors : []).map(norm).filter(Boolean));
       const extractId = (url) => {
         if (!url) return null;
         const m = String(url).match(/\/status\/(\d+)/);
@@ -813,7 +993,7 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
       const articles = document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"]');
       
       if (articles.length === 0) {
-        resolve({ success: false, message: 'Tweet bulunamadı. Sayfa yükleniyor olabilir.', stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAd: 0 } });
+        resolve({ success: false, message: 'Tweet bulunamadı. Sayfa yükleniyor olabilir.', stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAuthor: 0, skippedAd: 0 } });
         return;
       }
       
@@ -821,7 +1001,7 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
       
       // Uygun tweetleri bul
       const eligibleTweets = [];
-      let skippedAd = 0, skippedAlready = 0, skippedReply = 0, skippedRepost = 0;
+      let skippedAd = 0, skippedAlready = 0, skippedReply = 0, skippedRepost = 0, skippedAuthor = 0;
       
       for (const article of articles) {
         // Ana tweet linkini bul: zaman damgalı linki tercih et (quote içindeki
@@ -848,6 +1028,13 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
         // Linkteki kullanıcı adı: repost'ta orijinal yazara işaret eder
         let usernameFromLink = '';
         try { usernameFromLink = norm(href.split('/')[3] || ''); } catch (e) { usernameFromLink = ''; }
+
+        // Filtrelenen hesapların tweetleri hiçbir modda retweet edilmez
+        if (skipSet.has(usernameFromLink)) {
+          console.log(`Tweet ${currentTweetId} @${usernameFromLink} (filtreli hesap), atlanıyor`);
+          skippedAuthor++;
+          continue;
+        }
 
         
         // Promoted/Reklam tweet kontrolü - sadece güvenilir göstergelere bak
@@ -941,10 +1128,12 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
       
       if (eligibleTweets.length === 0) {
         const tabNote = tabKey === 'reposts' ? 'Reposts sekmesinde ' : 'Posts sekmesinde ';
+        const skipParts = [`kayıt ${skippedAlready}`, `reply ${skippedReply}`, `repost ${skippedRepost}`, `reklam ${skippedAd}`];
+        if (skippedAuthor) skipParts.push(`filtreli hesap ${skippedAuthor}`);
         resolve({
           success: false,
-          message: `@${targetUsername} için retweet edilebilir tweet bulunamadı. ${tabNote}${articles.length} tweet kontrol edildi (atlanan: kayıt ${skippedAlready}, reply ${skippedReply}, repost ${skippedRepost}, reklam ${skippedAd}).`,
-          stats: { checkedCount: articles.length, eligibleCount: 0, skippedAlready, skippedReply, skippedRepost, skippedAd }
+          message: `@${targetUsername} için retweet edilebilir tweet bulunamadı. ${tabNote}${articles.length} tweet kontrol edildi (atlanan: ${skipParts.join(', ')}).`,
+          stats: { checkedCount: articles.length, eligibleCount: 0, skippedAlready, skippedReply, skippedRepost, skippedAuthor, skippedAd }
         });
         return;
       }
@@ -968,7 +1157,7 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
               : `Hiç retweet gönderilemedi.${failNote}`,
             retweetedIds: retweetedIds,
             failedIds: failedIds,
-            stats: { checkedCount: articles.length, eligibleCount: eligibleTweets.length, skippedAlready, skippedReply, skippedRepost, skippedAd }
+            stats: { checkedCount: articles.length, eligibleCount: eligibleTweets.length, skippedAlready, skippedReply, skippedRepost, skippedAuthor, skippedAd }
           });
           return;
         }

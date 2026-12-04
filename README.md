@@ -27,6 +27,7 @@ It uses your existing logged-in X session. There is no paid API, no token, no pa
 - 🔄 **Scheduled retweets** — every 15, 30 or 60 minutes via the Chrome Alarms API.
 - 🔢 **Backlog control** — retweet the last 1–10 matching tweets per run.
 - 🎯 **Tweet type filter** — original tweets only, retweets only, or both.
+- 🚫 **Excluded accounts** — add accounts as tags in the popup and their tweets are never retweeted.
 - 💾 **History** — last 200 retweeted tweet IDs, so nothing is posted twice.
 - 🤖 **Human-like behaviour** — randomized delays in the fallback UI mode.
 - 📊 **Statistics** — total retweets, checks, reviewed tweets, last check and last successful action.
@@ -39,7 +40,7 @@ It uses your existing logged-in X session. There is no paid API, no token, no pa
 2. Open `chrome://extensions`.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select this folder.
-5. Open the extension popup, enter a username (without `@`), choose an interval and click **Kaydet**.
+5. Open the extension popup, enter a username (without `@`), choose an interval and click **Kaydet**. You can also add accounts under **Dışlanacak Hesaplar** so their tweets are never retweeted.
 
 For automatic checks, keep the browser running and stay signed in to X. The extension can open a tab if needed.
 
@@ -48,7 +49,7 @@ For automatic checks, keep the browser running and stay signed in to X. The exte
 1. `chrome.alarms` triggers a check at the chosen interval.
 2. **Lightweight mode:** the last tweets are fetched as JSON from the public FxTwitter API; retweeting uses X's `CreateRetweet` GraphQL endpoint with your existing cookies.
 3. **Fallback mode:** if the lightweight path fails (session, rate limit or a changed query ID), the extension opens the profile, finds `article[data-testid="tweet"]`, and clicks the retweet controls with delays.
-4. Replies, promoted posts and previously handled IDs are filtered out.
+4. Replies, promoted posts, previously handled IDs and tweets from excluded accounts are filtered out.
 5. The tweet ID is saved to history and the statistics are updated.
 
 ## 🔒 Privacy and safety

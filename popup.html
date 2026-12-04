@@ -228,6 +228,70 @@
       font-weight: 600;
     }
     
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      background: #e5f2ff;
+      color: #1d9bf0;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .chip button {
+      width: auto;
+      padding: 0;
+      background: transparent;
+      border: none;
+      color: #1d9bf0;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      border-radius: 50%;
+    }
+
+    .chip button:hover {
+      color: #f4212e;
+    }
+
+    .empty-chips {
+      font-size: 12px;
+      color: #8b98a5;
+      padding: 4px 0;
+    }
+
+    .add-row {
+      display: flex;
+      gap: 8px;
+    }
+
+    .add-row input {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .btn-add {
+      width: auto;
+      padding: 10px 16px;
+      border-radius: 6px;
+      background: #1d9bf0;
+      color: #ffffff;
+      font-size: 14px;
+    }
+
+    .btn-add:hover {
+      background: #1a8cd8;
+    }
+
     .spinner {
       display: none;
       width: 16px;
@@ -305,6 +369,16 @@
     <div class="help-text">Hedef hesabın orijinal tweetleri mi, başkalarından retweet ettikleri mi alınsın?</div>
   </div>
   
+  <div class="section">
+    <label for="skipAuthorInput">Dışlanacak Hesaplar</label>
+    <div id="skipAuthorChips" class="chip-list"></div>
+    <div class="add-row">
+      <input type="text" id="skipAuthorInput" placeholder="kullaniciadi (@ işareti olmadan)" />
+      <button id="addSkipAuthorBtn" class="btn-add" type="button">Ekle</button>
+    </div>
+    <div class="help-text">Bu hesapların tweetleri hiçbir zaman retweet edilmez. Etiket ekler gibi birden fazla hesap ekleyebilirsiniz.</div>
+  </div>
+
   <div id="statusMessage" class="status"></div>
   
   <div class="section">
