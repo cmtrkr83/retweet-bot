@@ -26,7 +26,7 @@ It uses your existing logged-in X session. There is no paid API, no token, no pa
 
 - 🔄 **Scheduled retweets** — every 15, 30 or 60 minutes via the Chrome Alarms API.
 - 🔢 **Backlog control** — retweet the last 1–10 matching tweets per run.
-- 🎯 **Tweet type filter** — original tweets only, retweets only, or both.
+- 🎯 **Tweet type filter** — original tweets only, retweets only, or both. In **both** mode the account's own tweets always take priority over its retweets, regardless of timeline order.
 - 🚫 **Excluded accounts** — add accounts as tags in the popup and their tweets are never retweeted.
 - 💾 **History** — last 200 retweeted tweet IDs, so nothing is posted twice.
 - 🤖 **Human-like behaviour** — randomized delays in the fallback UI mode.

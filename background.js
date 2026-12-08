@@ -439,17 +439,29 @@ async function recordRun(run) {
 
 async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, retweetType, skipAuthors = []) {
   // 1) Hafif okuma: Fx API (sekme yok, DOM yok)
-  const items = await fetchTimelineViaFx(targetUsername, Math.max(tweetCount * 2, 5));
+  // Öncelik kuralı için zaman çizelgesinin daha geniş bir dilimi taranır; aksi
+  // halde tweetCount=1 iken en üstteki retweet bütçeyi tüketip hesabın kendi
+  // tweetlerinin hiç görülmemesine yol açıyordu.
+  const items = await fetchTimelineViaFx(targetUsername, Math.max(tweetCount * 10, 20));
   console.log(`[hafif mod] Fx API'den ${items.length} tweet alındı`);
 
-  const eligible = [];
+  // Öncelik: 1) hesabın kendi tweetleri, 2) hesabın retweetleri.
+  // Zaman çizelgesi karışık geldiği için sıralama tek geçişte yapılmaz; iki
+  // kuyruğa ayrılır ve bütçe önce kendi tweetlerinden doldurulur.
+  const ownQueue = [];
+  const repostQueue = [];
+  const seenIds = new Set();
   const skipSet = new Set(normalizeSkipAuthors(skipAuthors));
-  let skippedAlready = 0, skippedReply = 0, skippedRepost = 0, skippedAuthor = 0;
+  let skippedAlready = 0, skippedReply = 0, skippedRepost = 0, skippedAuthor = 0, skippedDuplicate = 0;
   const targetLower = normalizeUsername(targetUsername);
   for (const item of items) {
     const rawId = item?.id ?? item?.tweetID;
     if (!rawId) continue;
     const itemId = String(rawId);
+    if (seenIds.has(itemId)) {
+      skippedDuplicate++;
+      continue;
+    }
     // Zaten retweet edilmiş mi?
     if (retweetHistory.some(h => String(h.tweetId) === itemId)) {
       console.log(`[hafif mod] ${itemId} zaten geçmişte var, atlanıyor`);
@@ -476,6 +488,7 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
     const hasRepostedBy = Boolean(item.reposted_by);
     const authorMismatch = Boolean(authorLower) && authorLower !== targetLower;
     const isRepost = hasRepostedBy || authorMismatch;
+
     if (retweetType === 'original' && isRepost) {
       console.log(`[hafif mod] ${itemId} repost, atlanıyor (orijinal modu)`);
       skippedRepost++;
@@ -486,13 +499,28 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
       skippedRepost++;
       continue;
     }
-    eligible.push(itemId);
-    if (eligible.length >= tweetCount) break;
+
+    seenIds.add(itemId);
+    if (isRepost) {
+      repostQueue.push(itemId);
+    } else {
+      ownQueue.push(itemId);
+    }
   }
+
+  // "both" modunda kendi tweetleri her zaman retweetlerden önce gelir.
+  // "original" sadece ownQueue, "retweets" sadece repostQueue kullanır.
+  const eligible = (retweetType === 'retweets'
+    ? repostQueue
+    : retweetType === 'original'
+      ? ownQueue
+      : ownQueue.concat(repostQueue)
+  ).slice(0, tweetCount);
 
   const stats = {
     checkedCount: items.length,
     eligibleCount: eligible.length,
+    skippedDuplicate,
     skippedAlready,
     skippedReply,
     skippedRepost,
