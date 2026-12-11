@@ -380,14 +380,18 @@ async function retweetViaGraphQL(tweetId) {
 async function saveRetweetsToHistory(targetUsername, retweetedIds) {
   const stored = await chrome.storage.local.get(['retweetHistory']);
   const retweetHistory = stored.retweetHistory || [];
+  const existing = new Set(retweetHistory.map(h => String(h.tweetId)));
+  const ts = new Date().toISOString();
   retweetedIds.forEach(tweetId => {
-    retweetHistory.push({ tweetId, username: targetUsername, timestamp: new Date().toISOString() });
+    if (existing.has(String(tweetId))) return;
+    existing.add(String(tweetId));
+    retweetHistory.push({ tweetId, username: targetUsername, timestamp: ts });
   });
   if (retweetHistory.length > 200) retweetHistory.splice(0, retweetHistory.length - 200);
   await chrome.storage.local.set({
     retweetHistory,
-    lastCheck: new Date().toISOString(),
-    lastSuccess: new Date().toISOString()
+    lastCheck: ts,
+    lastSuccess: ts
   });
 }
 
@@ -595,7 +599,7 @@ async function checkAndRetweetLight(targetUsername, retweetHistory, tweetCount, 
 async function checkAndRetweet(trigger = 'manual') {
   const startMs = Date.now();
   try {
-    console.log('checkAndRetweet başladı (heavy mod)');
+    console.log('checkAndRetweet başladı');
 
     const data = await chrome.storage.local.get(['targetUsername', 'retweetHistory', 'tweetCount', 'retweetType', 'skipAuthors']);
     if (!data.targetUsername) {
@@ -668,7 +672,9 @@ async function countArticles(tabId) {
   try {
     const r = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"]').length
+      // X'in 2026 arayüzünde tweet kartları düz <article> olarak render ediliyor;
+      // data-testid="tweet" / role="article" artık yok. Eski seçicileri de koru.
+      func: () => document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"], article').length
     });
     return r[0]?.result || 0;
   } catch (e) {
@@ -763,12 +769,43 @@ async function openRepostsTab(tabId, username, profileUrl) {
   return { ok: false, via: 'url', hint: 'Reposts sekmesi açılamadı (/reposts ve /retweets boş geldi). X arayüzü değişmiş olabilir.' };
 }
 
+// X, arka planda (active:false) açılan sekmelerde zaman çizelgesini render
+// etmiyor; DOM'da hiç article oluşmuyor ve tüm retweet kontrolleri boş dönüyor.
+// Bu yüzden kontrol sekmesini görünür/aktif yapıp pencereyi öne alıyoruz.
+async function ensureTabVisible(tab) {
+  if (!tab?.id) return;
+  try {
+    await chrome.tabs.update(tab.id, { active: true });
+  } catch (e) {
+    console.warn(`Sekme aktifleştirilemedi (${tab.id}):`, e?.message || e);
+  }
+  try {
+    if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+  } catch (e) {
+    console.warn(`Pencere öne alınamadı (${tab.windowId}):`, e?.message || e);
+  }
+  await new Promise(r => setTimeout(r, 600));
+}
+
 async function processProfileTab(targetTab, profileUrl, username, tabKey, history, budget, retweetType, skipAuthors = []) {
   const tabLabel = tabKey === 'reposts' ? 'Reposts' : 'Posts';
   console.log(`--- Sekme işleniyor: ${tabLabel} (bütçe: ${budget}) ---`);
+  await ensureTabVisible(targetTab);
   await chrome.tabs.update(targetTab.id, { url: profileUrl });
   await waitForPageComplete(targetTab.id);
-  const loaded = await waitForArticles(targetTab.id);
+  let loaded = await waitForArticles(targetTab.id);
+  if (!loaded) {
+    // X bazen ilk yüklemede boş kabuk bırakıyor; bir kez yenileyip tekrar dene.
+    console.warn(`[${tabLabel}] tweet yüklenemedi, sayfa yenilenip tekrar denenecek...`);
+    try {
+      await chrome.tabs.reload(targetTab.id);
+      await waitForPageComplete(targetTab.id, 20000);
+      await new Promise(r => setTimeout(r, 1500));
+      loaded = await waitForArticles(targetTab.id, 8, 1500);
+    } catch (e) {
+      console.warn(`[${tabLabel}] yenileme hatası:`, e?.message || e);
+    }
+  }
   if (tabKey === 'reposts') {
     let opened = await openRepostsTab(targetTab.id, username, profileUrl);
     if (!opened.ok) {
@@ -835,15 +872,17 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
     if (tabs.length > 0) {
       targetTab = tabs[0];
       console.log(`Mevcut sekme kullanılıyor: ${targetTab.id}`);
+      await ensureTabVisible(targetTab);
     } else {
-      // Yeni sekme aç
+      // Yeni sekme aç. active:true olmalı; X hidden sekmelerde timeline render etmiyor.
       console.log('Yeni Twitter sekmesi açılıyor...');
       targetTab = await chrome.tabs.create({ 
         url: profileUrl,
-        active: false 
+        active: true 
       });
       createdTabId = targetTab.id ?? null; // sadece kendi açtığımız sekmeyi kapat
       console.log(`Yeni sekme oluşturuldu: ${targetTab.id}`);
+      await ensureTabVisible(targetTab);
     }
     
     // X Temmuz 2026 sonrası: Posts ve Reposts ayrı sekmede. Ayar tipine göre
@@ -925,25 +964,9 @@ async function checkAndRetweetHeavy(trigger = 'manual', startMs = Date.now()) {
     if (result.success && result.retweetedIds && result.retweetedIds.length > 0) {
       console.log(`${result.retweetedIds.length} tweet retweet edildi`);
       
-      // Retweet geçmişine ekle
-      result.retweetedIds.forEach(tweetId => {
-        retweetHistory.push({
-          tweetId: tweetId,
-          username: data.targetUsername,
-          timestamp: new Date().toISOString()
-        });
-      });
-      
-      // Son 200 retweet'i sakla
-      if (retweetHistory.length > 200) {
-        retweetHistory.splice(0, retweetHistory.length - 200);
-      }
-      
-      await chrome.storage.local.set({
-        retweetHistory: retweetHistory,
-        lastCheck: new Date().toISOString(),
-        lastSuccess: new Date().toISOString()
-      });
+      // Geçmişi taze okuyup birleştir: hafif mod/heavy aynı anda yazarsa
+      // eski kopyanın yeni kayıtları ezmesini (race) engeller.
+      await saveRetweetsToHistory(data.targetUsername, result.retweetedIds);
       
       console.log('Geçmiş kaydedildi');
       const entry = await recordRun({ ...baseStats, success: true, message: result.message });
@@ -1017,8 +1040,16 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
         return;
       }
       
-      // Tweet'leri bul
-      const articles = document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"]');
+      // Tweet'leri bul. X 2026 arayüzünde kartlar düz <article> ve data-testid
+      // olmadan render ediliyor; eski seçicilere ek olarak düz <article> tara.
+      // Reposts sekmesinde her kart bir dış (social context) + bir iç article
+      // içeriyor; iç article'ı kullanıp ID ile tekilleştiriyoruz.
+      let articles = [...document.querySelectorAll('article')]
+        .filter(a => !a.querySelector('article'))
+        .filter(a => a.querySelector('a[href*="/status/"]'));
+      if (articles.length === 0) {
+        articles = [...document.querySelectorAll('article[data-testid="tweet"], article[data-testid="cellInnerDiv"], article[role="article"], [data-testid="tweet"]')];
+      }
       
       if (articles.length === 0) {
         resolve({ success: false, message: 'Tweet bulunamadı. Sayfa yükleniyor olabilir.', stats: { checkedCount: 0, eligibleCount: 0, skippedAlready: 0, skippedReply: 0, skippedRepost: 0, skippedAuthor: 0, skippedAd: 0 } });
@@ -1027,8 +1058,39 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
       
       console.log(`Toplam ${articles.length} tweet bulundu`);
       
+      // X testid'leri dönem dönem değiştiriyor (retweet -> repost, sonra tamamen
+      // kaldırıldı). Önce bilinen testid'ler, sonra aria-label ile buton tara.
+      const findRetweetButton = (root) => {
+        const sels = [
+          '[data-testid="retweet"]',
+          '[data-testid="repost"]',
+          '[data-testid="retweetButton"]',
+          '[data-testid="repostButton"]'
+        ];
+        for (const s of sels) {
+          const el = root.querySelector(s);
+          if (el) return el;
+        }
+        const btns = root.querySelectorAll('button[aria-label], div[role="button"][aria-label], [role="button"][aria-label]');
+        for (const b of btns) {
+          const l = (b.getAttribute('aria-label') || '').toLowerCase();
+          if (l.includes('repost') || l.includes('retweet') ||
+              l.includes('yeniden gönder') || l.includes('yeniden paylaş') ||
+              l.includes('tekrar paylaş')) return b;
+        }
+        return null;
+      };
+      // "Yeniden gönderildi" / "Undo repost" -> bu hesap tarafından zaten repost edilmiş.
+      const isRepostedLabel = (label) => {
+        const l = String(label || '').toLowerCase();
+        return l.includes('yeniden gönderildi') || l.includes('yeniden paylaşıldı') ||
+               l.includes('geri al') || l.includes('undo') ||
+               l.includes('reposted');
+      };
+
       // Uygun tweetleri bul
       const eligibleTweets = [];
+      const seenIds = new Set();
       let skippedAd = 0, skippedAlready = 0, skippedReply = 0, skippedRepost = 0, skippedAuthor = 0;
       
       for (const article of articles) {
@@ -1052,6 +1114,9 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
           console.log('Tweet ID alınamadı, atlanıyor');
           continue;
         }
+        // Aynı tweet (dış/iç wrapper veya quote) birden fazla kez taranmasın
+        if (seenIds.has(currentTweetId)) continue;
+        seenIds.add(currentTweetId);
 
         // Linkteki kullanıcı adı: repost'ta orijinal yazara işaret eder
         let usernameFromLink = '';
@@ -1092,6 +1157,14 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
         const alreadyRetweeted = (retweetHistory || []).some(item => String(item.tweetId) === currentTweetId);
         if (alreadyRetweeted) {
           console.log(`Tweet ${currentTweetId} zaten retweet edilmiş, atlanıyor`);
+          skippedAlready++;
+          continue;
+        }
+
+        // Geçmişte yoksa bile X'te repost butonu "Yeniden gönderildi" diyorsa atla
+        const preButton = findRetweetButton(article);
+        if (preButton && isRepostedLabel(preButton.getAttribute('aria-label'))) {
+          console.log(`Tweet ${currentTweetId} X tarafında zaten repost edilmiş, atlanıyor`);
           skippedAlready++;
           continue;
         }
@@ -1191,26 +1264,6 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
         }
 
         const tweet = eligibleTweets[index];
-        // Buton bulucu: X testid'leri dönem dönem değiştiriyor (retweet->repost).
-        // Sırayla dene: testid varyantları, sonra aria-label ile buton tara.
-        const findRetweetButton = (root) => {
-          const sels = [
-            '[data-testid="retweet"]',
-            '[data-testid="repost"]',
-            '[data-testid="retweetButton"]',
-            '[data-testid="repostButton"]'
-          ];
-          for (const s of sels) {
-            const el = root.querySelector(s);
-            if (el) return el;
-          }
-          const btns = root.querySelectorAll('button[aria-label], div[role="button"][aria-label]');
-          for (const b of btns) {
-            const l = (b.getAttribute('aria-label') || '').toLowerCase();
-            if (l.includes('repost') || l.includes('retweet') || l.includes('yeniden gönder') || l.includes('tekrar paylaş')) return b;
-          }
-          return null;
-        };
         // Zaten retweetlenmiş mi? (yeşil buton = aria-pressed true / label'da Undo)
         const retweetButton = findRetweetButton(tweet.element);
 
@@ -1234,10 +1287,10 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
 
         // İnsan benzeri gecikme ile retweet et
         setTimeout(() => {
-          // Tıklamadan önce "zaten retweetli" sinyalini yakala
+          // Tıklamadan önce "zaten repost" sinyalini yakala
           const pressed = retweetButton.getAttribute('aria-pressed') === 'true';
-          const btnLabel = (retweetButton.getAttribute('aria-label') || '').toLowerCase();
-          if (pressed || btnLabel.includes('undo') || btnLabel.includes('geri al')) {
+          const btnLabel = retweetButton.getAttribute('aria-label') || '';
+          if (pressed || isRepostedLabel(btnLabel)) {
             console.log(`Tweet ${tweet.tweetId} zaten retweetlenmiş görünüyor, atlanıyor`);
             failedIds.push({ tweetId: tweet.tweetId, reason: 'X tarafında zaten retweetli' });
             setTimeout(() => retweetNext(index + 1), 500);
@@ -1246,35 +1299,69 @@ function findAndRetweetLatest(targetUsername, retweetHistory, tweetCount, retwee
           retweetButton.click();
           console.log(`Retweet butonu tıklandı: ${tweet.tweetId}`);
 
-          // Retweet onay menüsünü bekle ve tıkla (testid varyantları)
-          setTimeout(() => {
-            const confirmButton = document.querySelector('[data-testid="retweetConfirm"]')
+          // Onay menüsünü bekle ve "Yeniden Paylaş" öğesine tıkla.
+          // Menü artık [role="menu"] / [role="menuitem"] olarak render ediliyor;
+          // eski data-testid'ler yedek olarak korunuyor.
+          let attempts = 0;
+          const pickConfirm = () => {
+            attempts++;
+            const legacyConfirm = document.querySelector('[data-testid="retweetConfirm"]')
               || document.querySelector('[data-testid="repostConfirm"]')
               || document.querySelector('[data-testid="retweetConfirmButton"]');
-            // Zaten retweetliyse menüde "Undo repost" çıkar, confirm olmaz
-            const undoButton = document.querySelector('[data-testid="unretweetConfirm"]')
+            if (legacyConfirm) {
+              legacyConfirm.click();
+              return true;
+            }
+            const undoLegacy = document.querySelector('[data-testid="unretweetConfirm"]')
               || document.querySelector('[data-testid="unrepostConfirm"]');
+            const menus = [...document.querySelectorAll('[role="menu"]')]
+              .filter(m => m.getClientRects().length > 0);
+            let actionItem = null;
+            let undoItem = null;
+            for (const menu of menus) {
+              for (const it of menu.querySelectorAll('[role="menuitem"]')) {
+                const t = (it.innerText || it.textContent || '').trim().toLowerCase();
+                if (!t) continue;
+                if (/geri al|undo|repostu kaldır|yeniden göndermeyi geri al/.test(t)) undoItem = it;
+                else if (/yeniden paylaş|yeniden gönder|repost|retweet/.test(t)) actionItem = it;
+              }
+            }
+            if (actionItem && !undoItem) {
+              actionItem.click();
+              return true;
+            }
+            if (undoItem || undoLegacy) return false;
+            return null; // henüz menü yok, tekrar dene
+          };
 
-            if (confirmButton) {
-              confirmButton.click();
+          const waitMenu = () => {
+            const res = pickConfirm();
+            if (res === true) {
               retweetedCount++;
               retweetedIds.push(tweet.tweetId);
               console.log(`Tweet retweet edildi: ${tweet.tweetId}`);
-
-              // Bir sonraki tweet için gecikme (Twitter rate limiting'den kaçınmak için)
               setTimeout(() => retweetNext(index + 1), 1500 + Math.random() * 1000);
-            } else {
-              // Açık menüyü kapatmaya çalış (ESC)
-              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27 }));
-              const reason = undoButton
-                ? 'X tarafında zaten retweetli (Undo menüsü)'
-                : 'onay butonu yok (rate-limit/oturum olabilir)';
-              console.log(`Retweet onay butonu bulunamadı: ${tweet.tweetId} - ${reason}`);
-              failedIds.push({ tweetId: tweet.tweetId, reason });
-              // Onay butonu bulunamadı, bir sonrakine geç
-              setTimeout(() => retweetNext(index + 1), 500);
+              return;
             }
-          }, 500 + Math.random() * 500);
+            if (res === false) {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27 }));
+              const reason = 'X tarafında zaten retweetli (Undo menüsü)';
+              console.log(`Tweet ${tweet.tweetId} atlanıyor: ${reason}`);
+              failedIds.push({ tweetId: tweet.tweetId, reason });
+              setTimeout(() => retweetNext(index + 1), 500);
+              return;
+            }
+            if (attempts >= 12) {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27 }));
+              const reason = 'onay menüsü açılmadı (rate-limit/oturum olabilir)';
+              console.log(`Retweet onayı bulunamadı: ${tweet.tweetId} - ${reason}`);
+              failedIds.push({ tweetId: tweet.tweetId, reason });
+              setTimeout(() => retweetNext(index + 1), 500);
+              return;
+            }
+            setTimeout(waitMenu, 250);
+          };
+          setTimeout(waitMenu, 400 + Math.random() * 300);
 
         }, 300 + Math.random() * 700);
       }
